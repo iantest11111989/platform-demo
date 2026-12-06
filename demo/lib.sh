@@ -293,18 +293,24 @@ error_ratio() {
 }
 # Waits until Argo CD has synced <commit> and the Deployment has rolled out,
 # printing the 5xx share every 10 s; then keeps printing it for <settle> s.
+# "Synced" means Argo CD's last sync operation succeeded on <commit>, not
+# .status.sync.revision: that is the commit Git points at, and it changes as
+# soon as Argo CD re-reads Git, before anything is applied (while the old
+# pods still pass `rollout status`).
 narrate_git() { # narrate_git <commit> <settle s> <timeout s>
   local want=$1 settle=$2 deadline=$(( $(date +%s) + $3 )) rev synced_at=''
   run kubectl -n argocd annotate applications.argoproj.io "$APP" argocd.argoproj.io/refresh=normal --overwrite
   note "asks Argo CD to re-read Git now instead of at its next poll"
-  show "kubectl -n argocd get applications.argoproj.io $APP -o jsonpath='{.status.sync.revisions}'"
+  show "kubectl -n argocd get applications.argoproj.io $APP -o jsonpath='{.status.operationState.phase} {.status.operationState.syncResult.revisions}'"
   show "kubectl get --raw '/api/v1/namespaces/monitoring/services/kube-prometheus-stack-prometheus:9090/proxy/api/v1/query?query=sum(rate(http_requests_total{namespace=\"$NS\",route=~\"/work|/echo\",status=~\"5..\"}[1m])) / sum(rate(http_requests_total{namespace=\"$NS\",route=~\"/work|/echo\"}[1m]))'   # URL-encoded when sent"
   note "every 10 s: which commit Argo CD has synced, and the share of requests failing"
   while :; do
-    # One revision per source (the app takes its chart and its values from
-    # different places): the Git commit is the one that looks like a SHA.
+    # The commit Argo CD's last successful sync applied. One revision per
+    # source (the app takes its chart and its values from different places):
+    # the Git commit is the one that looks like a SHA.
     rev=$(kubectl -n argocd get applications.argoproj.io "$APP" -o json 2>/dev/null |
-      jq -r '[.status.sync.revision // empty, .status.sync.revisions[]?] | map(select(test("^[0-9a-f]{40}$"))) | first // ""')
+      jq -r '.status.operationState // {} | select(.phase == "Succeeded") | .syncResult // {} |
+        [.revision // empty, .revisions[]?] | map(select(test("^[0-9a-f]{40}$"))) | first // ""')
     if [ -z "$synced_at" ] && [ "$rev" = "$want" ] &&
        kubectl -n "$NS" rollout status deployment/orders-gateway --timeout=1s >/dev/null 2>&1; then
       synced_at=$(date +%s)
